@@ -2,7 +2,7 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Child, Command, Stdio},
 };
 
 use eframe::egui;
@@ -62,6 +62,10 @@ struct Launcher {
     status: String,
     status_error: bool,
     dirty: bool,
+    source_dir: String,
+    install_dir: String,
+    setup_complete: bool,
+    build_process: Option<Child>,
 }
 
 impl Launcher {
@@ -72,6 +76,20 @@ impl Launcher {
             .unwrap_or_default()
             .trim()
             .to_owned();
+        let source_dir = fs::read_to_string(home.join("source-path.txt"))
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let install_dir = fs::read_to_string(home.join("install-path.txt"))
+            .unwrap_or_else(|_| {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|p| p.display().to_string()))
+                    .unwrap_or_default()
+            })
+            .trim()
+            .to_owned();
+        let setup_complete = home.join("setup-complete.txt").is_file();
         let settings_path = home.join("vicecore-settings.txt");
         let text = fs::read_to_string(settings_path).unwrap_or_default();
         let settings = menu::parse_settings(&text).into_iter().collect();
@@ -97,10 +115,14 @@ impl Launcher {
             settings,
             folders,
             folders_dirty: false,
-            page: "picture".to_owned(),
+            page: if setup_complete { "home" } else { "setup" }.to_owned(),
             status: "Ready".to_owned(),
             status_error: false,
             dirty: false,
+            source_dir,
+            install_dir,
+            setup_complete,
+            build_process: None,
         }
     }
 
@@ -125,6 +147,8 @@ impl Launcher {
         let result = (|| -> anyhow::Result<()> {
             fs::create_dir_all(&home)?;
             fs::write(home.join("game-path.txt"), self.game_dir.trim())?;
+            fs::write(home.join("source-path.txt"), self.source_dir.trim())?;
+            fs::write(home.join("install-path.txt"), self.install_dir.trim())?;
             let mut out = String::from("# VICECORE settings. Shared with the in-game F1 menu.\n");
             for (key, value) in &self.settings {
                 if key == menu::HOME_ROW || key == menu::CACHE_ROW {
@@ -216,9 +240,7 @@ impl Launcher {
     }
 
     fn cli_path(&self) -> Option<PathBuf> {
-        std::env::current_exe()
-            .ok()
-            .map(|p| p.with_file_name("vicecore.exe"))
+        Some(Path::new(self.install_dir.trim()).join("vicecore.exe"))
     }
 
     fn run_cli(&mut self, args: Vec<std::ffi::OsString>, label: &str) {
@@ -260,11 +282,8 @@ impl Launcher {
             return;
         }
         self.save();
-        let Some(launcher) = std::env::current_exe().ok() else {
-            self.set_status("Could not locate the launcher executable", true);
-            return;
-        };
-        let vicecore = launcher.with_file_name("vicecore.exe");
+
+        let vicecore = Path::new(self.install_dir.trim()).join("vicecore.exe");
         if !vicecore.is_file() {
             self.set_status(
                 format!(
@@ -297,6 +316,177 @@ impl Launcher {
         self.save();
     }
 
+    fn choose_install_folder(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Select VICECORE install folder")
+            .pick_folder()
+        {
+            self.install_dir = path.display().to_string();
+        }
+    }
+
+    fn choose_source_folder(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Select existing VICECORE source folder")
+            .pick_folder()
+        {
+            self.source_dir = path.display().to_string();
+        }
+    }
+
+    fn start_build(&mut self, clone_latest: bool) {
+        if self.build_process.is_some() {
+            self.set_status("A VICECORE setup/build task is already running", true);
+            return;
+        }
+        let source = PathBuf::from(self.source_dir.trim());
+        let install = PathBuf::from(self.install_dir.trim());
+        if self.install_dir.trim().is_empty() {
+            self.set_status("Select a VICECORE installation folder first", true);
+            return;
+        }
+        if !clone_latest && !source.join("Cargo.toml").is_file() {
+            self.set_status("Select a valid VICECORE source folder first", true);
+            return;
+        }
+        self.save();
+        let src = source.display().to_string().replace("'", "''");
+        let dst = install.display().to_string().replace("'", "''");
+        let script = if clone_latest {
+            format!(
+                "$ErrorActionPreference='Stop'; $src='{src}'; $dst='{dst}'; if (!(Test-Path (Join-Path $src 'Cargo.toml'))) {{ if ((Test-Path $src) -and (Get-ChildItem -Force $src | Select-Object -First 1)) {{ throw 'Source destination is not empty' }}; git clone --depth 1 https://github.com/RealEragosBilal/ViceCore.git $src; if ($LASTEXITCODE -ne 0) {{ throw 'Git clone failed' }} }}; Set-Location $src; cargo build --release --bin vicecore; if ($LASTEXITCODE -ne 0) {{ throw 'Cargo build failed' }}; New-Item -ItemType Directory -Force -Path $dst | Out-Null; Copy-Item (Join-Path $src 'target\\release\\vicecore.exe') (Join-Path $dst 'vicecore.exe') -Force"
+            )
+        } else {
+            format!(
+                "$ErrorActionPreference='Stop'; Set-Location '{src}'; cargo build --release --bin vicecore; if ($LASTEXITCODE -ne 0) {{ throw 'Cargo build failed' }}; New-Item -ItemType Directory -Force -Path '{dst}' | Out-Null; Copy-Item (Join-Path (Get-Location) 'target\\release\\vicecore.exe') (Join-Path '{dst}' 'vicecore.exe') -Force"
+            )
+        };
+        match Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                &script,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => {
+                self.build_process = Some(child);
+                self.set_status(
+                    if clone_latest {
+                        "Downloading latest VICECORE source, building and installing..."
+                    } else {
+                        "Building VICECORE and installing vicecore.exe..."
+                    },
+                    false,
+                );
+            }
+            Err(e) => self.set_status(format!("Could not start build process: {e}"), true),
+        }
+    }
+
+    fn finish_setup(&mut self) {
+        if !self.game_exe().is_file() {
+            self.set_status(
+                "Select the folder containing game_scarlett_master.exe",
+                true,
+            );
+            return;
+        }
+        if !Path::new(self.install_dir.trim())
+            .join("vicecore.exe")
+            .is_file()
+        {
+            self.set_status(
+                "VICECORE runtime is missing. Install or build it first.",
+                true,
+            );
+            return;
+        }
+        self.save();
+        let _ = fs::write(home_dir().join("setup-complete.txt"), "complete");
+        self.setup_complete = true;
+        self.page = "home".to_owned();
+        self.set_status("Setup completed. VICECORE is ready.", false);
+    }
+
+    fn setup_page(&mut self, ui: &mut egui::Ui) {
+        ui.heading("VICECORE SETUP");
+        ui.label(
+            "Configure the game, install location and VICECORE source before the first launch.",
+        );
+        ui.add_space(16.0);
+        ui.group(|ui| {
+            ui.heading("1. Game path");
+            ui.horizontal(|ui| {
+                ui.label("Game folder");
+                ui.text_edit_singleline(&mut self.game_dir);
+                if ui.button("Browse...").clicked() {
+                    self.choose_game_folder();
+                }
+            });
+            let valid = self.game_exe().is_file();
+            ui.colored_label(
+                if valid {
+                    egui::Color32::LIGHT_GREEN
+                } else {
+                    egui::Color32::LIGHT_YELLOW
+                },
+                if valid {
+                    "Game executable detected"
+                } else {
+                    "Select the folder containing game_scarlett_master.exe"
+                },
+            );
+        });
+        ui.add_space(12.0);
+        ui.group(|ui| {
+            ui.heading("2. VICECORE installation path");
+            ui.horizontal(|ui| {
+                ui.text_edit_singleline(&mut self.install_dir);
+                if ui.button("Browse...").clicked() { self.choose_install_folder(); }
+            });
+            ui.label("The built vicecore.exe will be copied here. For PLAY, use the same folder as VICECORE-Launcher.exe.");
+        });
+        ui.add_space(12.0);
+        ui.group(|ui| {
+            ui.heading("3. VICECORE source");
+            ui.label("Do you have the ViceCore Source installed, or do you want to install them to install automatically?");
+            ui.horizontal(|ui| {
+                if ui.button("I have the source").clicked() { self.choose_source_folder(); }
+                if ui.button("Automatically install latest source + build").clicked() {
+                    if let Some(parent) = rfd::FileDialog::new().set_title("Choose where to install VICECORE source").pick_folder() {
+                        self.source_dir = parent.join("VICECORE-Source").display().to_string();
+                        self.save();
+                        self.start_build(true);
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Source folder");
+                ui.text_edit_singleline(&mut self.source_dir);
+                if ui.button("Browse...").clicked() { self.choose_source_folder(); }
+            });
+            let source_ok = Path::new(self.source_dir.trim()).join("Cargo.toml").is_file();
+            ui.colored_label(if source_ok { egui::Color32::LIGHT_GREEN } else { egui::Color32::GRAY },
+                if source_ok { "VICECORE source detected" } else { "No valid source folder selected" });
+        });
+        ui.add_space(12.0);
+        ui.group(|ui| {
+            ui.heading("4. Build");
+            ui.label("Builds the release executable from the selected source using Cargo, then copies vicecore.exe to the installation path.");
+            ui.horizontal(|ui| {
+                if ui.add_enabled(self.build_process.is_none() && Path::new(self.source_dir.trim()).join("Cargo.toml").is_file(), egui::Button::new("BUILD VICECORE")).clicked() {
+                    self.start_build(false);
+                }
+                if ui.button("Finish setup").clicked() { self.finish_setup(); }
+            });
+        });
+    }
     fn setting_row(&mut self, ui: &mut egui::Ui, item: &Item) {
         let current = self.selected(item.var);
         ui.horizontal(|ui| {
@@ -525,6 +715,28 @@ impl Launcher {
 
 impl eframe::App for Launcher {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let mut finished = None;
+        if let Some(child) = self.build_process.as_mut() {
+            if let Ok(Some(status)) = child.try_wait() {
+                finished = Some(status.success());
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(500));
+            }
+        }
+        if let Some(success) = finished {
+            self.build_process = None;
+            if success {
+                self.set_status("VICECORE build/install completed successfully.", false);
+                if self.game_exe().is_file() {
+                    self.finish_setup();
+                }
+            } else {
+                self.set_status(
+                    "VICECORE build/install failed. Check Rust, Cargo, Git and the build output.",
+                    true,
+                );
+            }
+        }
         egui::TopBottomPanel::top("topbar").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.heading(
@@ -564,6 +776,7 @@ impl eframe::App for Launcher {
                     self.page = "home".to_owned();
                 }
                 ui.add_space(10.0);
+                if ui.selectable_label(self.page == "setup", "  SETUP").clicked() { self.page = "setup".to_owned(); }
                 ui.label(
                     egui::RichText::new("CONFIGURATION")
                         .small()
@@ -581,7 +794,7 @@ impl eframe::App for Launcher {
                 ui.add_space(20.0);
                 ui.separator();
                 ui.label(
-                    egui::RichText::new("VICECORE  Ã¢â‚¬Â¢  0.1.0")
+                    egui::RichText::new("VICECORE  ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢  0.1.0")
                         .small()
                         .color(egui::Color32::GRAY),
                 );
@@ -590,7 +803,9 @@ impl eframe::App for Launcher {
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.add_space(10.0);
             egui::ScrollArea::vertical().show(ui, |ui| {
-                if self.page == "home" {
+                if self.page == "setup" {
+                    self.setup_page(ui);
+                } else if self.page == "home" {
                     self.home_page(ui);
                 } else {
                     self.settings_page(ui);
