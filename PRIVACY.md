@@ -13,7 +13,7 @@ The launcher does not upload the runtime log. It reads the local log and extract
 - Session duration and VICECORE process exit code
 - VICECORE build/version and console profile
 - Selected VICECORE rendering options (DLSS mode, frame generation, RT, resolution and frame-generation type)
-- CPU model, logical processor count, Windows edition/version and installed system memory
+- CPU model, logical processor count, Windows edition/version and Windows-visible system memory
 - GPU model, dedicated GPU memory, DirectX shader model, GPU driver and Streamline SDK version
 - DLSS Frame Generation present counts, plus runtime warning/error counts
 
@@ -46,3 +46,4 @@ The original runtime log remains local and is not copied into that folder.
 ## Changing or withdrawing consent
 
 Set Step 5 to No, do not share in the launcher's SETUP tab. No reports will be uploaded for subsequent sessions. Previously uploaded issues remain in the private telemetry repository and can be deleted by its owner.
+

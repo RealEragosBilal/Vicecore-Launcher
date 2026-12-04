@@ -44,6 +44,7 @@ GPL-3.0-or-later.
 
 The first-run SETUP wizard includes Step 5 for analytics consent. Telemetry is off by default. When enabled, the launcher monitors sessions it starts and, after the VICECORE process exits, submits a sanitized hardware/session summary as an issue to the private repository RealEragosBilal/ViceCore-Telemetry.
 
-Raw runtime logs are never uploaded. The report is built from a strict allowlist of hardware facts, selected rendering settings, session duration, exit status and warning/error counts. See PRIVACY.md for the exact data fields and exclusions.
+Raw runtime logs are never uploaded. The report is built from a strict allowlist of hardware facts (including logical processor count), selected rendering settings, session duration, exit status and warning/error counts. See PRIVACY.md for the exact data fields and exclusions.
 
 Uploading requires GitHub CLI (gh) to be installed and authenticated with write access to the private telemetry repository. If upload fails, only the sanitized report is saved locally in %LOCALAPPDATA%\vicecore\analytics. The launcher must remain open until the game session ends for automatic session detection.
+
