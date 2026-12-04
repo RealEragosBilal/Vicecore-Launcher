@@ -1,0 +1,686 @@
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use eframe::egui;
+use vicecore_core::menu::{self, ITEMS, Item, PAGES, PRESET, PRESETS, default_value, page_of};
+
+const GAME_EXE: &str = "game_scarlett_master.exe";
+
+fn main() -> eframe::Result<()> {
+    // Apply the same folder selection the game runtime applies before it reads settings.
+    let folder_notes = unsafe { vicecore_core::folders::apply() };
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1180.0, 780.0])
+            .with_min_inner_size([900.0, 620.0])
+            .with_title("VICECORE Launcher"),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "VICECORE Launcher",
+        options,
+        Box::new(move |cc| {
+            style(&cc.egui_ctx);
+            let mut launcher = Launcher::new();
+            if !folder_notes.is_empty() {
+                launcher.set_status(folder_notes.join(" "), false);
+            }
+            Ok(Box::new(launcher))
+        }),
+    )
+}
+
+fn style(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.window_fill = egui::Color32::from_rgb(17, 20, 27);
+    visuals.panel_fill = egui::Color32::from_rgb(13, 16, 22);
+    visuals.extreme_bg_color = egui::Color32::from_rgb(9, 12, 17);
+    visuals.faint_bg_color = egui::Color32::from_rgb(28, 33, 43);
+    visuals.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(24, 29, 38);
+    visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(31, 38, 49);
+    visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(43, 55, 71);
+    visuals.widgets.active.bg_fill = egui::Color32::from_rgb(30, 130, 170);
+    visuals.selection.bg_fill = egui::Color32::from_rgb(0, 145, 190);
+    visuals.selection.stroke.color = egui::Color32::WHITE;
+    ctx.set_visuals(visuals);
+    ctx.style_mut(|s| {
+        s.spacing.item_spacing = egui::vec2(10.0, 10.0);
+        s.visuals.override_text_color = Some(egui::Color32::from_rgb(225, 232, 241));
+    });
+}
+
+struct Launcher {
+    game_dir: String,
+    settings: BTreeMap<String, String>,
+    folders: BTreeMap<String, String>,
+    folders_dirty: bool,
+    page: String,
+    status: String,
+    status_error: bool,
+    dirty: bool,
+}
+
+impl Launcher {
+    fn new() -> Self {
+        let home = home_dir();
+        let _ = fs::create_dir_all(&home);
+        let game_path = fs::read_to_string(home.join("game-path.txt"))
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let settings_path = home.join("vicecore-settings.txt");
+        let text = fs::read_to_string(settings_path).unwrap_or_default();
+        let settings = menu::parse_settings(&text).into_iter().collect();
+        let folder_file =
+            vicecore_core::folders::file().unwrap_or_else(|| home.join("folders.txt"));
+        let folder_text = fs::read_to_string(folder_file).unwrap_or_default();
+        let folder_lines = vicecore_core::folders::parse(&folder_text);
+        let mut folders = BTreeMap::new();
+        folders.insert(
+            menu::HOME_ROW.to_owned(),
+            vicecore_core::folders::value(&folder_lines, vicecore_core::folders::HOME)
+                .unwrap_or_default()
+                .to_owned(),
+        );
+        folders.insert(
+            menu::CACHE_ROW.to_owned(),
+            vicecore_core::folders::value(&folder_lines, vicecore_core::folders::CACHE)
+                .unwrap_or_default()
+                .to_owned(),
+        );
+        Self {
+            game_dir: game_path,
+            settings,
+            folders,
+            folders_dirty: false,
+            page: "picture".to_owned(),
+            status: "Ready".to_owned(),
+            status_error: false,
+            dirty: false,
+        }
+    }
+
+    fn set_status(&mut self, message: impl Into<String>, error: bool) {
+        self.status = message.into();
+        self.status_error = error;
+    }
+
+    fn selected(&self, var: &str) -> String {
+        if var == menu::HOME_ROW || var == menu::CACHE_ROW {
+            return self.folders.get(var).cloned().unwrap_or_default();
+        }
+        self.settings
+            .get(var)
+            .cloned()
+            .or_else(|| default_value(var).map(str::to_owned))
+            .unwrap_or_default()
+    }
+
+    fn save(&mut self) {
+        let home = home_dir();
+        let result = (|| -> anyhow::Result<()> {
+            fs::create_dir_all(&home)?;
+            fs::write(home.join("game-path.txt"), self.game_dir.trim())?;
+            let mut out = String::from("# VICECORE settings. Shared with the in-game F1 menu.\n");
+            for (key, value) in &self.settings {
+                if key == menu::HOME_ROW || key == menu::CACHE_ROW {
+                    continue;
+                }
+                out.push_str(key);
+                out.push('=');
+                out.push_str(value);
+                out.push('\n');
+            }
+            fs::write(home.join("vicecore-settings.txt"), out)?;
+
+            if self.folders_dirty {
+                let folder_file =
+                    vicecore_core::folders::file().unwrap_or_else(|| home.join("folders.txt"));
+                let previous = fs::read_to_string(&folder_file).unwrap_or_default();
+                let mut lines = vicecore_core::folders::parse(&previous);
+                let active_home = std::env::var_os("VICECORE_HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| home.clone());
+                let active_cache = std::env::var_os("VICECORE_CACHE_DIR")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| active_home.join("cache"));
+                for (row, key, from, active) in [
+                    (
+                        menu::HOME_ROW,
+                        vicecore_core::folders::HOME,
+                        vicecore_core::folders::MOVE_HOME_FROM,
+                        active_home,
+                    ),
+                    (
+                        menu::CACHE_ROW,
+                        vicecore_core::folders::CACHE,
+                        vicecore_core::folders::MOVE_CACHE_FROM,
+                        active_cache.clone(),
+                    ),
+                ] {
+                    let value = self.folders.get(row).cloned().unwrap_or_default();
+                    lines.retain(|(old, _)| old != key);
+                    lines.push((key.to_owned(), value));
+                    if !lines.iter().any(|(old, _)| old == from) {
+                        lines.push((from.to_owned(), active.display().to_string()));
+                    }
+                }
+                if !lines
+                    .iter()
+                    .any(|(key, _)| key == vicecore_core::folders::MOVE_CACHE_FROM)
+                {
+                    lines.push((
+                        vicecore_core::folders::MOVE_CACHE_FROM.to_owned(),
+                        active_cache.display().to_string(),
+                    ));
+                }
+                let mut folder_out =
+                    String::from("# The folders picked in F1 (TOOLS). Empty: the default.\r\n");
+                for (key, value) in lines {
+                    folder_out.push_str(&format!("{key}={value}\r\n"));
+                }
+                if let Some(parent) = folder_file.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(folder_file, folder_out)?;
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                self.dirty = false;
+                self.folders_dirty = false;
+                self.set_status("Settings saved", false);
+            }
+            Err(e) => self.set_status(format!("Could not save settings: {e:#}"), true),
+        }
+    }
+
+    fn choose_game_folder(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Select game folder")
+            .pick_folder()
+        {
+            self.game_dir = path.display().to_string();
+            self.dirty = true;
+            self.save();
+        }
+    }
+
+    fn game_exe(&self) -> PathBuf {
+        Path::new(self.game_dir.trim()).join(GAME_EXE)
+    }
+
+    fn cli_path(&self) -> Option<PathBuf> {
+        std::env::current_exe()
+            .ok()
+            .map(|p| p.with_file_name("vicecore.exe"))
+    }
+
+    fn run_cli(&mut self, args: Vec<std::ffi::OsString>, label: &str) {
+        self.save();
+        let Some(cli) = self.cli_path().filter(|p| p.is_file()) else {
+            self.set_status("vicecore.exe is missing beside the launcher", true);
+            return;
+        };
+        let mut command = Command::new(cli);
+        command.args(args);
+        if !self.game_dir.trim().is_empty() {
+            command.current_dir(self.game_dir.trim());
+        }
+        match command.spawn() {
+            Ok(_) => self.set_status(format!("{label} started in a separate process"), false),
+            Err(e) => self.set_status(format!("Could not start {label}: {e}"), true),
+        }
+    }
+
+    fn open_bindings(&mut self) {
+        let file = home_dir().join("bindings.ini");
+        if !file.is_file() {
+            self.set_status("bindings.ini is created after enabling Mouse and Keyboard and starting the game once", true);
+            return;
+        }
+        match Command::new("notepad.exe").arg(file).spawn() {
+            Ok(_) => self.set_status("Opened bindings.ini", false),
+            Err(e) => self.set_status(format!("Could not open bindings.ini: {e}"), true),
+        }
+    }
+
+    fn launch(&mut self) {
+        let game = self.game_exe();
+        if !game.is_file() {
+            self.set_status(
+                format!("Game executable not found: {}", game.display()),
+                true,
+            );
+            return;
+        }
+        self.save();
+        let Some(launcher) = std::env::current_exe().ok() else {
+            self.set_status("Could not locate the launcher executable", true);
+            return;
+        };
+        let vicecore = launcher.with_file_name("vicecore.exe");
+        if !vicecore.is_file() {
+            self.set_status(
+                format!(
+                    "vicecore.exe is missing beside the launcher: {}",
+                    vicecore.display()
+                ),
+                true,
+            );
+            return;
+        }
+        match Command::new(vicecore)
+            .arg("play")
+            .arg(&game)
+            .current_dir(Path::new(self.game_dir.trim()))
+            .spawn()
+        {
+            Ok(_) => self.set_status("VICECORE started. The game is launching...", false),
+            Err(e) => self.set_status(format!("Could not start VICECORE: {e}"), true),
+        }
+    }
+
+    fn apply_preset(&mut self, preset: &str) {
+        self.settings.insert(PRESET.to_owned(), preset.to_owned());
+        if let Some((_, values)) = PRESETS.iter().find(|(name, _)| *name == preset) {
+            for (key, value) in *values {
+                self.settings.insert((*key).to_owned(), (*value).to_owned());
+            }
+        }
+        self.dirty = true;
+        self.save();
+    }
+
+    fn setting_row(&mut self, ui: &mut egui::Ui, item: &Item) {
+        let current = self.selected(item.var);
+        ui.horizontal(|ui| {
+            ui.add_sized(
+                [260.0, 26.0],
+                egui::Label::new(egui::RichText::new(item.label).strong()),
+            );
+            let mut picked = current.clone();
+            if item.var == menu::HOME_ROW || item.var == menu::CACHE_ROW {
+                ui.add_sized(
+                    [240.0, 28.0],
+                    egui::TextEdit::singleline(&mut picked).hint_text(
+                        if item.var == menu::HOME_ROW {
+                            "Default VICECORE data folder"
+                        } else {
+                            "Default shader cache folder"
+                        },
+                    ),
+                );
+                if ui.button("Browse...").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_title("Select folder")
+                        .pick_folder()
+                    {
+                        picked = path.display().to_string();
+                    }
+                }
+            } else if item.var == menu::ADAPTER {
+                egui::ComboBox::from_id_salt(("setting", item.var))
+                    .selected_text(
+                        gpu_adapters()
+                            .iter()
+                            .find(|(v, _)| *v == current)
+                            .map(|(_, label)| label.as_str())
+                            .unwrap_or("AUTO"),
+                    )
+                    .width(300.0)
+                    .show_ui(ui, |ui| {
+                        for (value, label) in gpu_adapters() {
+                            ui.selectable_value(&mut picked, value.clone(), label.as_str());
+                        }
+                    });
+            } else {
+                let id = egui::Id::new(("setting", item.var));
+                egui::ComboBox::from_id_salt(id)
+                    .selected_text(
+                        item.values
+                            .iter()
+                            .find(|(v, _)| *v == current)
+                            .map(|(_, label)| *label)
+                            .unwrap_or(if current.is_empty() {
+                                "DEFAULT"
+                            } else {
+                                &current
+                            }),
+                    )
+                    .width(300.0)
+                    .show_ui(ui, |ui| {
+                        for (value, label) in item.values {
+                            ui.selectable_value(&mut picked, (*value).to_owned(), *label);
+                        }
+                    });
+            }
+            if item.var == menu::BINDS && ui.button("Open bindings.ini").clicked() {
+                self.open_bindings();
+            }
+            if picked != current {
+                if item.var == menu::HOME_ROW || item.var == menu::CACHE_ROW {
+                    self.folders.insert(item.var.to_owned(), picked);
+                    self.folders_dirty = true;
+                } else {
+                    self.settings.insert(item.var.to_owned(), picked);
+                    self.settings.insert(PRESET.to_owned(), "custom".to_owned());
+                }
+                self.dirty = true;
+            }
+            if item.live {
+                ui.label(
+                    egui::RichText::new("IN-GAME LIVE")
+                        .small()
+                        .color(egui::Color32::from_rgb(80, 190, 150)),
+                );
+            }
+        });
+        ui.separator();
+    }
+
+    fn home_page(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Welcome to VICECORE");
+        ui.label("Configure your game and launch it with the VICECORE runtime.");
+        ui.add_space(18.0);
+
+        ui.group(|ui| {
+            ui.set_min_width(ui.available_width());
+            ui.heading("Game installation");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label("Game folder");
+                ui.add_sized(
+                    [ui.available_width() - 105.0, 32.0],
+                    egui::TextEdit::singleline(&mut self.game_dir).hint_text(r"C:\Games\YourGame"),
+                );
+                if ui.button("Browse...").clicked() {
+                    self.choose_game_folder();
+                }
+            });
+            let exe = self.game_exe();
+            let valid = exe.is_file();
+            ui.horizontal(|ui| {
+                let color = if valid {
+                    egui::Color32::from_rgb(80, 190, 150)
+                } else {
+                    egui::Color32::from_rgb(225, 155, 80)
+                };
+                ui.label(
+                    egui::RichText::new(if valid {
+                        "GAME DETECTED"
+                    } else {
+                        "GAME NOT FOUND"
+                    })
+                    .color(color)
+                    .strong(),
+                );
+                ui.label(exe.display().to_string());
+            });
+        });
+
+        ui.add_space(18.0);
+        ui.group(|ui| {
+            ui.set_min_width(ui.available_width());
+            ui.heading("Quick settings");
+            ui.add_space(8.0);
+            let preset = self.selected(PRESET);
+            let mut picked = preset.clone();
+            ui.horizontal(|ui| {
+                ui.label("Preset");
+                egui::ComboBox::from_id_salt("quick-preset")
+                    .selected_text(
+                        PRESETS
+                            .iter()
+                            .find(|(name, _)| *name == preset)
+                            .map(|(name, _)| *name)
+                            .unwrap_or("custom"),
+                    )
+                    .show_ui(ui, |ui| {
+                        for (name, _) in PRESETS {
+                            ui.selectable_value(&mut picked, (*name).to_owned(), *name);
+                        }
+                    });
+            });
+            if picked != preset {
+                self.apply_preset(&picked);
+            }
+            ui.label("Every option is also available in the matching category on the left.");
+        });
+
+        ui.add_space(24.0);
+        ui.horizontal(|ui| {
+            let can_launch = self.game_exe().is_file();
+            if ui
+                .add_enabled(
+                    can_launch,
+                    egui::Button::new(
+                        egui::RichText::new("  PLAY WITH VICECORE  ")
+                            .size(20.0)
+                            .strong(),
+                    )
+                    .min_size(egui::vec2(260.0, 58.0)),
+                )
+                .clicked()
+            {
+                self.launch();
+            }
+            if ui.button("Save settings").clicked() {
+                self.save();
+            }
+        });
+    }
+
+    fn settings_page(&mut self, ui: &mut egui::Ui) {
+        let page_label = PAGES
+            .iter()
+            .find(|(key, _)| *key == self.page)
+            .map(|(_, label)| *label)
+            .unwrap_or("SETTINGS");
+        ui.heading(page_label);
+        ui.label("These values are stored in the same settings file used by the in-game F1 menu.");
+        ui.add_space(14.0);
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            let page_items: Vec<&Item> = ITEMS.iter()
+                .filter(|item| item.var != PRESET && item.var != menu::PAGE && page_of(item.var) == self.page)
+                .collect();
+            for item in page_items {
+                self.setting_row(ui, item);
+            }
+            if self.page == "tools" {
+                ui.add_space(12.0);
+                ui.heading("Launcher actions");
+                ui.label("These actions run through the same VICECORE command-line engine as the F1 menu.");
+                ui.label(egui::RichText::new("Close the game before preloading, clearing the cache, or importing/exporting saves.").small().color(egui::Color32::from_rgb(220, 165, 90)));
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Preload shaders").clicked() {
+                        self.run_cli(vec![std::ffi::OsString::from("preload"), std::ffi::OsString::from(self.game_dir.trim())], "Shader preload");
+                    }
+                    if ui.button("Clear shader cache").clicked() {
+                        self.run_cli(vec![std::ffi::OsString::from("clear-shaders")], "Shader cache clear");
+                    }
+                    if ui.button("Export save").clicked() {
+                        self.run_cli(vec![std::ffi::OsString::from("save-export"), std::ffi::OsString::from("--game"), std::ffi::OsString::from(self.game_dir.trim())], "Save export");
+                    }
+                    if ui.button("Import save...").clicked() {
+                        if let Some(zip) = rfd::FileDialog::new().add_filter("VICECORE save", &["zip"]).pick_file() {
+                            self.run_cli(vec![std::ffi::OsString::from("save-import"), zip.into_os_string(), std::ffi::OsString::from("--game"), std::ffi::OsString::from(self.game_dir.trim())], "Save import");
+                        }
+                    }
+                    if ui.button("Reset all settings").clicked() {
+                        self.settings.clear();
+                        self.dirty = true;
+                        self.save();
+                    }
+                });
+            }
+        });
+    }
+}
+
+impl eframe::App for Launcher {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        egui::TopBottomPanel::top("topbar").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading(
+                    egui::RichText::new("V")
+                        .size(30.0)
+                        .strong()
+                        .color(egui::Color32::from_rgb(0, 170, 220)),
+                );
+                ui.heading(egui::RichText::new("VICECORE").size(23.0).strong());
+                ui.add_space(12.0);
+                ui.label(
+                    egui::RichText::new("GAME LAUNCHER")
+                        .small()
+                        .color(egui::Color32::GRAY),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Save").clicked() {
+                        self.save();
+                    }
+                    if self.dirty {
+                        ui.label(
+                            egui::RichText::new("UNSAVED CHANGES")
+                                .small()
+                                .color(egui::Color32::from_rgb(230, 170, 70)),
+                        );
+                    }
+                });
+            });
+        });
+
+        egui::SidePanel::left("navigation")
+            .resizable(false)
+            .default_width(205.0)
+            .show(ctx, |ui| {
+                ui.add_space(12.0);
+                if ui.selectable_label(self.page == "home", "  HOME").clicked() {
+                    self.page = "home".to_owned();
+                }
+                ui.add_space(10.0);
+                ui.label(
+                    egui::RichText::new("CONFIGURATION")
+                        .small()
+                        .strong()
+                        .color(egui::Color32::GRAY),
+                );
+                for (key, label) in PAGES {
+                    if ui
+                        .selectable_label(self.page == *key, format!("  {label}"))
+                        .clicked()
+                    {
+                        self.page = (*key).to_owned();
+                    }
+                }
+                ui.add_space(20.0);
+                ui.separator();
+                ui.label(
+                    egui::RichText::new("VICECORE  Ã¢â‚¬Â¢  0.1.0")
+                        .small()
+                        .color(egui::Color32::GRAY),
+                );
+            });
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.add_space(10.0);
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                if self.page == "home" {
+                    self.home_page(ui);
+                } else {
+                    self.settings_page(ui);
+                }
+            });
+        });
+
+        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let color = if self.status_error {
+                    egui::Color32::from_rgb(240, 110, 100)
+                } else {
+                    egui::Color32::from_rgb(115, 175, 205)
+                };
+                ui.label(egui::RichText::new(&self.status).color(color));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(
+                            "Settings: %LOCALAPPDATA%\\vicecore\\vicecore-settings.txt",
+                        )
+                        .small()
+                        .color(egui::Color32::GRAY),
+                    );
+                });
+            });
+        });
+
+        if self.dirty {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+    }
+}
+
+fn gpu_adapters() -> &'static [(String, String)] {
+    static ALL: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| {
+        let mut all = vec![(String::new(), "AUTO".to_owned())];
+        #[cfg(windows)]
+        {
+            use windows::Win32::Graphics::Dxgi::{
+                CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
+            };
+            // SAFETY: creates a local DXGI factory and only reads adapter descriptions.
+            unsafe {
+                if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
+                    for i in 0.. {
+                        let Ok(adapter) = factory.EnumAdapters1(i) else {
+                            break;
+                        };
+                        let Ok(desc) = adapter.GetDesc1() else {
+                            continue;
+                        };
+                        if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0
+                            || (desc.DedicatedVideoMemory as u64) < (2 << 30)
+                        {
+                            continue;
+                        }
+                        let len = desc
+                            .Description
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(desc.Description.len());
+                        let name = String::from_utf16_lossy(&desc.Description[..len])
+                            .trim()
+                            .to_owned();
+                        if all.iter().any(|(value, _)| *value == name) {
+                            continue;
+                        }
+                        let gb = (desc.DedicatedVideoMemory as u64 + (512 << 20)) >> 30;
+                        let shown = format!(
+                            "{} {gb} GB",
+                            name.trim_start_matches("NVIDIA ")
+                                .trim_start_matches("GeForce ")
+                                .to_ascii_uppercase()
+                        );
+                        all.push((name, shown));
+                    }
+                }
+            }
+        }
+        all
+    })
+    .as_slice()
+}
+fn home_dir() -> PathBuf {
+    if let Some(path) = std::env::var_os("VICECORE_HOME").filter(|p| !p.is_empty()) {
+        return PathBuf::from(path);
+    }
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("vicecore")
+}

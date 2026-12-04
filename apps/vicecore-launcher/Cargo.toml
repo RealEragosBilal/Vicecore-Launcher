@@ -1,0 +1,24 @@
+﻿[package]
+name = "vicecore-launcher"
+description = "Windows launcher and settings UI for VICECORE"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "VICECORE-Launcher"
+path = "src/main.rs"
+
+[dependencies]
+vicecore-core.workspace = true
+anyhow.workspace = true
+eframe = { version = "0.33", default-features = false, features = ["default_fonts", "glow"] }
+rfd = "0.15"
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }
+
+[lints]
+workspace = true
