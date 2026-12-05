@@ -72,6 +72,8 @@ struct Launcher {
     install_dir: String,
     setup_complete: bool,
     build_process: Option<Child>,
+    dependencies_process: Option<Child>,
+    dependencies_log: Option<PathBuf>,
     update_process: Option<Child>,
     update_log: Option<PathBuf>,
     update_check: Option<Receiver<Result<String, String>>>,
@@ -145,6 +147,8 @@ impl Launcher {
             install_dir,
             setup_complete,
             build_process: None,
+            dependencies_process: None,
+            dependencies_log: None,
             update_process: None,
             update_log: None,
             update_check: None,
@@ -912,6 +916,163 @@ if ($backup) {{ Write-Output "Rollback backup: $backup" }}
             }
         }
     }
+    fn start_dependency_install(&mut self) {
+        if self.dependencies_process.is_some()
+            || self.build_process.is_some()
+            || self.update_process.is_some()
+        {
+            self.set_status(
+                "Another installation or build task is already running",
+                true,
+            );
+            return;
+        }
+        let log_dir = home_dir().join("logs");
+        if let Err(error) = fs::create_dir_all(&log_dir) {
+            self.set_status(format!("Could not prepare dependency log: {error}"), true);
+            return;
+        }
+        let log_path = log_dir.join("dependency-install.log");
+        let script = r#"
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$rustc = Join-Path $env:USERPROFILE '.cargo\bin\rustc.exe'
+  if (!(Test-Path $rustc)) {
+    Write-Output 'Downloading Rust installer...'
+    $rustup = Join-Path $env:TEMP 'rustup-init.exe'
+    Invoke-WebRequest 'https://win.rustup.rs/x86_64' -OutFile $rustup
+    Start-Process -FilePath $rustup -ArgumentList @('-y','--default-host','x86_64-pc-windows-msvc','--default-toolchain','stable','--profile','minimal') -Wait
+    if (!(Test-Path $rustc)) { throw 'Rust installation did not complete successfully.' }
+  } else { Write-Output 'Rust is already installed.' }
+  $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+  $vs = $null
+  if (Test-Path $vswhere) {
+    $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+  }
+  if (!$vs -or !(Test-Path (Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'))) {
+    Write-Output 'Downloading Visual Studio 2022 Build Tools installer...'
+    $vsInstaller = Join-Path $env:TEMP 'vs_BuildTools.exe'
+    Invoke-WebRequest 'https://aka.ms/vs/17/release/vs_BuildTools.exe' -OutFile $vsInstaller
+    Write-Output 'Launching the official Build Tools installer. Windows may request administrator approval.'
+    $args = '--wait --passive --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended'
+    $proc = Start-Process -FilePath $vsInstaller -ArgumentList $args -Verb RunAs -Wait -PassThru
+    if ($proc.ExitCode -notin @(0, 3010)) { throw "Visual Studio Build Tools installer exited with code $($proc.ExitCode)." }
+  } else { Write-Output 'MSVC C++ Build Tools are already installed.' }
+  Write-Output 'Dependency installation finished. Restart VICECORE Launcher to refresh PATH and re-check the toolchain.'
+"#;
+        let script_path = home_dir().join("install-dependencies.ps1");
+        if let Err(error) = fs::write(&script_path, script) {
+            self.set_status(
+                format!("Could not write dependency installer: {error}"),
+                true,
+            );
+            return;
+        }
+        let log = match fs::File::create(&log_path) {
+            Ok(file) => file,
+            Err(error) => {
+                self.set_status(format!("Could not create dependency log: {error}"), true);
+                return;
+            }
+        };
+        let stderr = match log.try_clone() {
+            Ok(file) => file,
+            Err(error) => {
+                self.set_status(format!("Could not open dependency log: {error}"), true);
+                return;
+            }
+        };
+        let mut command = Command::new("powershell.exe");
+        command
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(&script_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log))
+            .stderr(Stdio::from(stderr));
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000);
+        }
+        match command.spawn() {
+            Ok(child) => {
+                self.dependencies_process = Some(child);
+                self.dependencies_log = Some(log_path);
+                self.set_status("Installing missing build dependencies. This can take several minutes; approve the Windows UAC prompt if shown.", false);
+            }
+            Err(error) => self.set_status(
+                format!("Could not start dependency installer: {error}"),
+                true,
+            ),
+        }
+    }
+
+    fn dependencies_page(&mut self, ui: &mut egui::Ui) {
+        ui.heading("BUILD DEPENDENCIES");
+        ui.label("Install the toolchain required to build VICECORE from source.");
+        ui.add_space(12.0);
+        let rust = rust_toolchain_installed();
+        let msvc = msvc_build_tools_installed();
+        let sdk = windows_sdk_installed();
+        for (name, installed) in [
+            ("Rust (rustc + Cargo)", rust),
+            ("MSVC C++ Build Tools", msvc),
+            ("Windows SDK", sdk),
+        ] {
+            ui.group(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(name).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.colored_label(
+                            if installed {
+                                egui::Color32::LIGHT_GREEN
+                            } else {
+                                egui::Color32::LIGHT_YELLOW
+                            },
+                            if installed { "INSTALLED" } else { "MISSING" },
+                        );
+                    });
+                });
+            });
+        }
+        ui.add_space(10.0);
+        let all_ready = rust && msvc && sdk;
+        if all_ready {
+            ui.colored_label(
+                egui::Color32::LIGHT_GREEN,
+                "All required build dependencies were detected.",
+            );
+        } else {
+            ui.label("The installer downloads Rust and the official Visual Studio 2022 C++ Build Tools. The Windows SDK is included through the recommended components.");
+        }
+        ui.add_enabled_ui(self.dependencies_process.is_none(), |ui| {
+            if ui
+                .add_enabled(
+                    !all_ready,
+                    egui::Button::new("INSTALL DEPENDENCIES").min_size(egui::vec2(220.0, 42.0)),
+                )
+                .clicked()
+            {
+                self.start_dependency_install();
+            }
+        });
+        if let Some(path) = &self.dependencies_log {
+            ui.add_space(8.0);
+            ui.label(format!("Installation log: {}", path.display()));
+            if ui.button("Open installation log").clicked() {
+                let _ = Command::new("notepad.exe").arg(path).spawn();
+            }
+        }
+        ui.add_space(10.0);
+        ui.label(egui::RichText::new("After installation, restart the launcher so Windows environment changes are picked up. These tools are only needed for building from source, not for playing a prebuilt VICECORE release.").small().color(egui::Color32::GRAY));
+    }
+
     fn finish_setup(&mut self) {
         if !self.game_exe().is_file() {
             self.set_status(
@@ -1276,6 +1437,36 @@ if ($backup) {{ Write-Output "Rollback backup: $backup" }}
 
 impl eframe::App for Launcher {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let mut dependency_finished = None;
+        if let Some(child) = self.dependencies_process.as_mut() {
+            match child.try_wait() {
+                Ok(Some(status)) => dependency_finished = Some(status.success()),
+                Ok(None) => ctx.request_repaint_after(std::time::Duration::from_millis(700)),
+                Err(_) => dependency_finished = Some(false),
+            }
+        }
+        if let Some(success) = dependency_finished {
+            self.dependencies_process = None;
+            if success {
+                self.set_status("Dependency installer finished. Restart the launcher and refresh dependency status.", false);
+            } else {
+                let detail = self
+                    .dependencies_log
+                    .as_ref()
+                    .and_then(|path| fs::read_to_string(path).ok())
+                    .and_then(|contents| {
+                        contents
+                            .lines()
+                            .rev()
+                            .find(|line| !line.trim().is_empty())
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| {
+                        "Open the dependency installation log for details.".to_owned()
+                    });
+                self.set_status(format!("Dependency installation failed: {detail}"), true);
+            }
+        }
         let mut finished = None;
         if let Some(child) = self.build_process.as_mut() {
             if let Ok(Some(status)) = child.try_wait() {
@@ -1450,6 +1641,12 @@ impl eframe::App for Launcher {
                 {
                     self.page = "updates".to_owned();
                 }
+                if ui
+                    .selectable_label(self.page == "dependencies", "  BUILD DEPENDENCIES")
+                    .clicked()
+                {
+                    self.page = "dependencies".to_owned();
+                }
                 ui.label(
                     egui::RichText::new("CONFIGURATION")
                         .small()
@@ -1478,6 +1675,8 @@ impl eframe::App for Launcher {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 if self.page == "setup" {
                     self.setup_page(ui);
+                } else if self.page == "dependencies" {
+                    self.dependencies_page(ui);
                 } else if self.page == "updates" {
                     self.updates_page(ui);
                 } else if self.page == "home" {
@@ -1512,6 +1711,68 @@ impl eframe::App for Launcher {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
     }
+}
+
+fn rust_toolchain_installed() -> bool {
+    static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *INSTALLED.get_or_init(|| {
+        let cargo_bin = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .unwrap_or_default()
+            .join(".cargo")
+            .join("bin");
+        cargo_bin.join("rustc.exe").is_file() && cargo_bin.join("cargo.exe").is_file()
+    })
+}
+
+fn msvc_build_tools_installed() -> bool {
+    static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *INSTALLED.get_or_init(|| {
+        let vswhere = PathBuf::from(std::env::var_os("ProgramFiles(x86)").unwrap_or_default())
+            .join("Microsoft Visual Studio")
+            .join("Installer")
+            .join("vswhere.exe");
+        if !vswhere.is_file() {
+            return false;
+        }
+        Command::new(vswhere)
+            .args([
+                "-latest",
+                "-products",
+                "*",
+                "-requires",
+                "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                "-property",
+                "installationPath",
+            ])
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| {
+                let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                !path.is_empty()
+                    && Path::new(&path)
+                        .join("VC")
+                        .join("Auxiliary")
+                        .join("Build")
+                        .join("vcvars64.bat")
+                        .is_file()
+            })
+            .unwrap_or(false)
+    })
+}
+
+fn windows_sdk_installed() -> bool {
+    static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *INSTALLED.get_or_init(|| {
+        let include = PathBuf::from(std::env::var_os("ProgramFiles(x86)").unwrap_or_default())
+            .join("Windows Kits")
+            .join("10")
+            .join("Include");
+        fs::read_dir(include)
+            .ok()
+            .is_some_and(|mut entries| entries.next().is_some())
+    })
 }
 
 fn gpu_adapters() -> &'static [(String, String)] {
