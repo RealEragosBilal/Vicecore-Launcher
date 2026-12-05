@@ -47,4 +47,15 @@ fn main() {
         .join("vicecore-launcher-icon.res");
     std::fs::write(&out, res).expect("the .res is written into OUT_DIR");
     println!("cargo:rustc-link-arg-bins={}", out.display());
+    println!("cargo:rerun-if-env-changed=VICECORE_LAUNCHER_COMMIT");
+    let commit = std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        .filter(|value| value.len() == 40 && value.chars().all(|c| c.is_ascii_hexdigit()))
+        .or_else(|| std::env::var("VICECORE_LAUNCHER_COMMIT").ok())
+        .unwrap_or_else(|| "unknown".to_owned());
+    println!("cargo:rustc-env=VICECORE_LAUNCHER_COMMIT={commit}");
 }

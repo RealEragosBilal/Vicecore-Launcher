@@ -1,10 +1,12 @@
-﻿# VICECORE Launcher
+# VICECORE Launcher
 
 Standalone Windows launcher and settings manager for VICECORE.
 
 ## Features
 
 - First-run SETUP wizard and a permanent SETUP navigation tab
+- Automatic VICECORE runtime and launcher self-update checks on startup
+- One-click source download and release build with backup/rollback protection
 - Select and persist the game, VICECORE installation and source folders
 - Download the latest source from the VICECORE GitHub repository and build/install the release runtime automatically
 - Build an existing VICECORE source checkout and copy `vicecore.exe` into the selected install folder
@@ -22,6 +24,17 @@ The VICECORE repository currently does not publish a GitHub Release binary or a 
 
 The **BUILD VICECORE** button builds the selected source checkout and copies the resulting runtime to the install folder. For the PLAY button and CLI actions, select the same install folder that contains `VICECORE-Launcher.exe`.
 
+## Runtime updater
+
+The UPDATES tab checks the latest `main` commit on the VICECORE repository when the launcher starts and allows a manual recheck. Updates are built from a separate staging clone; the configured source checkout, settings and game files are not modified. The installed `vicecore.exe` is replaced only after a successful release build, and the previous executable is retained as `vicecore-backup-*.exe` for manual rollback. The first update records the installed commit because older runtime builds do not contain updater metadata.
+
+The VICECORE source repository is private. Git must be installed and authenticated with an account that has repository read access. Rust/Cargo and the Windows MSVC build tools are required to compile updates. The updater updates the VICECORE runtime, not the launcher executable itself.
+
+## Launcher self-update
+
+The UPDATES page also checks the private `Vicecore-Launcher` repository. A launcher update is built from a separate staging clone. Once the new executable is ready, a small helper waits for the current launcher to exit, backs up the old executable, installs the new one and restarts the launcher. If replacement fails, the previous executable is restored. The launcher and runtime have independent update checks and version markers.
+
+The self-updater requires Git authentication with read access to the private launcher repository, Rust/Cargo and Windows MSVC build tools. It does not update while a game session or another build/update task is running.
 ## Build the launcher
 
 Requirements: Rust 1.89+ and the Windows MSVC build tools.

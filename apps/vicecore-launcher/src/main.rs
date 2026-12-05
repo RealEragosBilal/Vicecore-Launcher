@@ -4,6 +4,8 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::mpsc::{self, Receiver},
+    thread,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -11,6 +13,8 @@ use eframe::egui;
 use vicecore_core::menu::{self, ITEMS, Item, PAGES, PRESET, PRESETS, default_value, page_of};
 
 const GAME_EXE: &str = "game_scarlett_master.exe";
+const CORE_REPOSITORY: &str = "https://github.com/RealEragosBilal/ViceCore.git";
+const LAUNCHER_REPOSITORY: &str = "https://github.com/RealEragosBilal/Vicecore-Launcher.git";
 
 fn main() -> eframe::Result<()> {
     // Apply the same folder selection the game runtime applies before it reads settings.
@@ -68,6 +72,14 @@ struct Launcher {
     install_dir: String,
     setup_complete: bool,
     build_process: Option<Child>,
+    update_process: Option<Child>,
+    update_log: Option<PathBuf>,
+    update_check: Option<Receiver<Result<String, String>>>,
+    latest_commit: Option<String>,
+    installed_commit: Option<String>,
+    launcher_update_check: Option<Receiver<Result<String, String>>>,
+    latest_launcher_commit: Option<String>,
+    installed_launcher_commit: Option<String>,
     analytics_enabled: bool,
     session_process: Option<Child>,
     session_started: Option<Instant>,
@@ -120,7 +132,7 @@ impl Launcher {
                 .unwrap_or_default()
                 .to_owned(),
         );
-        Self {
+        let mut launcher = Self {
             game_dir: game_path,
             settings,
             folders,
@@ -133,12 +145,30 @@ impl Launcher {
             install_dir,
             setup_complete,
             build_process: None,
+            update_process: None,
+            update_log: None,
+            update_check: None,
+            latest_commit: None,
+            launcher_update_check: None,
+            latest_launcher_commit: None,
+            installed_launcher_commit: fs::read_to_string(home.join("launcher-commit.txt"))
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+                .or_else(|| option_env!("VICECORE_LAUNCHER_COMMIT").map(str::to_owned)),
+            installed_commit: fs::read_to_string(home.join("runtime-commit.txt"))
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty()),
             analytics_enabled,
             session_process: None,
             session_started: None,
             session_started_at: None,
             previous_log: None,
-        }
+        };
+        launcher.start_update_check();
+        launcher.start_launcher_update_check();
+        launcher
     }
 
     fn set_status(&mut self, message: impl Into<String>, error: bool) {
@@ -497,6 +527,391 @@ impl Launcher {
         }
     }
 
+    fn start_update_check(&mut self) {
+        if self.update_check.is_some() || self.update_process.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let result = Command::new("git")
+                .args(["ls-remote", CORE_REPOSITORY, "refs/heads/main"])
+                .output()
+                .map_err(|e| format!("Could not run Git: {e}"))
+                .and_then(|output| {
+                    if !output.status.success() {
+                        return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+                    }
+                    let sha = String::from_utf8_lossy(&output.stdout)
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned();
+                    if sha.len() != 40 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+                        return Err("GitHub did not return a valid main-branch commit".to_owned());
+                    }
+                    Ok(sha.to_ascii_lowercase())
+                });
+            let _ = tx.send(result);
+        });
+        self.update_check = Some(rx);
+        self.set_status("Checking for VICECORE updates...", false);
+    }
+
+    fn start_launcher_update_check(&mut self) {
+        if self.launcher_update_check.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let result = Command::new("git")
+                .args(["ls-remote", LAUNCHER_REPOSITORY, "refs/heads/main"])
+                .output()
+                .map_err(|e| format!("Could not run Git: {e}"))
+                .and_then(|output| {
+                    if !output.status.success() {
+                        return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+                    }
+                    let sha = String::from_utf8_lossy(&output.stdout)
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned();
+                    if sha.len() != 40 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+                        return Err("GitHub did not return a valid launcher commit".to_owned());
+                    }
+                    Ok(sha.to_ascii_lowercase())
+                });
+            let _ = tx.send(result);
+        });
+        self.launcher_update_check = Some(rx);
+    }
+
+    fn start_launcher_update(&mut self) {
+        if self.build_process.is_some()
+            || self.update_process.is_some()
+            || self.session_process.is_some()
+        {
+            self.set_status(
+                "Close the game and finish other build/update tasks before updating the launcher",
+                true,
+            );
+            return;
+        }
+        let Some(expected) = self.latest_launcher_commit.clone() else {
+            self.set_status("Check for launcher updates first", true);
+            return;
+        };
+        let exe = match std::env::current_exe() {
+            Ok(path) => path,
+            Err(e) => {
+                self.set_status(format!("Cannot locate launcher executable: {e}"), true);
+                return;
+            }
+        };
+        let Some(install_dir) = exe.parent() else {
+            self.set_status("Cannot locate launcher installation folder", true);
+            return;
+        };
+        let home = home_dir();
+        let update_root = home.join("updates");
+        if let Err(e) = fs::create_dir_all(&update_root) {
+            self.set_status(format!("Cannot create update folder: {e}"), true);
+            return;
+        }
+        let src = update_root.join(format!("launcher-source-{}", &expected[..12]));
+        let log_path = update_root.join(format!("launcher-update-{}.log", &expected[..12]));
+        let src = src.display().to_string().replace("'", "''");
+        let exe_path = exe.display().to_string().replace("'", "''");
+        let install = install_dir.display().to_string().replace("'", "''");
+        let marker = home
+            .join("launcher-commit.txt")
+            .display()
+            .to_string()
+            .replace("'", "''");
+        let script = format!(
+            r#"$ErrorActionPreference='Stop'
+$src='{src}'; $exe='{exe_path}'; $install='{install}'; $expected='{expected}'; $marker='{marker}'
+if (Test-Path $src) {{ Remove-Item -LiteralPath $src -Recurse -Force }}
+git clone --depth 1 --branch main '{repo}' $src
+if ($LASTEXITCODE -ne 0) {{ throw 'Could not download launcher source. Check GitHub access.' }}
+$actual=(git -C $src rev-parse HEAD).Trim()
+if ($LASTEXITCODE -ne 0 -or $actual -ne $expected) {{ throw 'Launcher main branch changed during download. Retry the update.' }}
+Write-Output "Building launcher commit $actual..."
+`$env:VICECORE_LAUNCHER_COMMIT=`$actual
+cargo build --release -p vicecore-launcher --manifest-path (Join-Path $src 'Cargo.toml')
+if ($LASTEXITCODE -ne 0) {{ throw 'Launcher build failed. Existing launcher remains unchanged.' }}
+$built=Join-Path $src 'target\release\VICECORE-Launcher.exe'
+if (!(Test-Path $built)) {{ throw 'Build finished but VICECORE-Launcher.exe was not found.' }}
+$temp=Join-Path $install 'VICECORE-Launcher.exe.update'
+Copy-Item -LiteralPath $built -Destination $temp -Force
+$helper=Join-Path $env:TEMP ('vicecore-launcher-swap-' + [guid]::NewGuid().ToString('N') + '.ps1')
+$helperBody=@"
+param([int]`$ParentPid,[string]`$Exe,[string]`$Temp,[string]`$Marker,[string]`$Commit)
+`$ErrorActionPreference='Stop'
+try {{
+  while (Get-Process -Id `$ParentPid -ErrorAction SilentlyContinue) {{ Start-Sleep -Milliseconds 400 }}
+  `$backup=`$Exe + '.backup-' + (Get-Date -Format 'yyyyMMdd-HHmmssfff')
+  Move-Item -LiteralPath `$Exe -Destination `$backup -Force
+  try {{ Move-Item -LiteralPath `$Temp -Destination `$Exe -Force }} catch {{ Move-Item -LiteralPath `$backup -Destination `$Exe -Force; throw }}
+  Set-Content -LiteralPath `$Marker -Value `$Commit -NoNewline
+  Start-Process -FilePath `$Exe
+}} catch {{
+  if (!(Test-Path `$Exe)) {{ `$b=Get-ChildItem (Split-Path `$Exe) -Filter 'VICECORE-Launcher.exe.backup-*' | Sort-Object LastWriteTime -Descending | Select-Object -First 1; if (`$b) {{ Move-Item `$b.FullName `$Exe -Force }} }}
+  Add-Content -LiteralPath (Join-Path `$env:TEMP 'vicecore-launcher-update-error.log') -Value `$_.Exception.Message
+}}
+"@
+Set-Content -LiteralPath $helper -Value $helperBody -Encoding UTF8
+$logOut=Join-Path $env:TEMP 'vicecore-launcher-swap.log'
+$logErr=Join-Path $env:TEMP 'vicecore-launcher-swap-error.log'
+$arguments='-NoProfile -ExecutionPolicy Bypass -File "' + $helper + '" -ParentPid {pid} -Exe "' + $exe + '" -Temp "' + $temp + '" -Marker "' + $marker + '" -Commit ' + $expected
+Start-Process -FilePath 'powershell.exe' -ArgumentList $arguments -WindowStyle Hidden -RedirectStandardOutput $logOut -RedirectStandardError $logErr
+Write-Output 'Launcher update staged. Closing launcher so the updater can safely replace its executable.'
+"#,
+            repo = LAUNCHER_REPOSITORY,
+            pid = std::process::id()
+        );
+        let log_file = match fs::File::create(&log_path) {
+            Ok(file) => file,
+            Err(e) => {
+                self.set_status(format!("Cannot create launcher update log: {e}"), true);
+                return;
+            }
+        };
+        let stderr = match log_file.try_clone() {
+            Ok(file) => file,
+            Err(e) => {
+                self.set_status(format!("Cannot open launcher update log: {e}"), true);
+                return;
+            }
+        };
+        let mut command = Command::new("powershell.exe");
+        command
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                &script,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log_file))
+            .stderr(Stdio::from(stderr));
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000);
+        }
+        match command.spawn() {
+            Ok(_) => {
+                let _ = fs::write(home.join("launcher-update-pending.txt"), &expected);
+                std::process::exit(0);
+            }
+            Err(e) => self.set_status(format!("Could not start launcher updater: {e}"), true),
+        }
+    }
+    fn start_runtime_update(&mut self) {
+        if self.update_process.is_some() || self.build_process.is_some() {
+            self.set_status("Another build or update task is already running", true);
+            return;
+        }
+        if self.session_process.is_some() {
+            self.set_status("Close the game before installing a VICECORE update", true);
+            return;
+        }
+        let Some(expected) = self.latest_commit.clone() else {
+            self.set_status("Check for updates first", true);
+            return;
+        };
+        if self.install_dir.trim().is_empty() {
+            self.set_status(
+                "Select the VICECORE installation folder in SETUP first",
+                true,
+            );
+            self.page = "setup".to_owned();
+            return;
+        }
+        let install = PathBuf::from(self.install_dir.trim());
+        let home = home_dir();
+        let update_root = home.join("updates");
+        let log_path = update_root.join(format!("update-{}.log", &expected[..12]));
+        if let Err(e) = fs::create_dir_all(&update_root) {
+            self.set_status(format!("Could not prepare update folder: {e}"), true);
+            return;
+        }
+        let src = update_root
+            .join(format!("source-{}", &expected[..12]))
+            .display()
+            .to_string()
+            .replace("'", "''");
+        let dst = install.display().to_string().replace("'", "''");
+        let marker = home
+            .join("runtime-commit.txt")
+            .display()
+            .to_string()
+            .replace("'", "''");
+        let script = format!(
+            r#"$ErrorActionPreference='Stop'
+$src='{src}'; $dst='{dst}'; $expected='{expected}'; $marker='{marker}'
+if (Test-Path $src) {{ Remove-Item -LiteralPath $src -Recurse -Force }}
+git clone --depth 1 --branch main '{repo}' $src
+if ($LASTEXITCODE -ne 0) {{ throw 'Could not download VICECORE source. Check GitHub repository access and Git credentials.' }}
+$actual=(git -C $src rev-parse HEAD).Trim()
+if ($LASTEXITCODE -ne 0 -or $actual -ne $expected) {{ throw 'The main branch changed during download. Check for updates and retry.' }}
+Write-Output "Building VICECORE commit $actual..."
+cargo build --release --bin vicecore --manifest-path (Join-Path $src 'Cargo.toml')
+if ($LASTEXITCODE -ne 0) {{ throw 'VICECORE release build failed. The installed runtime was not changed.' }}
+$built=Join-Path $src 'target\release\vicecore.exe'
+if (!(Test-Path $built)) {{ throw 'Build finished but vicecore.exe was not found.' }}
+New-Item -ItemType Directory -Force -Path $dst | Out-Null
+$temp=Join-Path $dst 'vicecore.exe.update'; $runtime=Join-Path $dst 'vicecore.exe'
+Copy-Item -LiteralPath $built -Destination $temp -Force
+$backup=$null
+if (Test-Path $runtime) {{ $backup=Join-Path $dst ('vicecore-backup-' + (Get-Date -Format 'yyyyMMdd-HHmmssfff') + '.exe'); Move-Item -LiteralPath $runtime -Destination $backup }}
+try {{ Move-Item -LiteralPath $temp -Destination $runtime }} catch {{ if ($backup -and (Test-Path $backup)) {{ Move-Item -LiteralPath $backup -Destination $runtime -Force }}; throw }}
+Set-Content -LiteralPath $marker -Value $actual -NoNewline
+Write-Output "VICECORE updated to $actual"
+if ($backup) {{ Write-Output "Rollback backup: $backup" }}
+"#,
+            repo = CORE_REPOSITORY
+        );
+        let log_file = match fs::File::create(&log_path) {
+            Ok(file) => file,
+            Err(e) => {
+                self.set_status(format!("Could not create update log: {e}"), true);
+                return;
+            }
+        };
+        let stderr = match log_file.try_clone() {
+            Ok(file) => file,
+            Err(e) => {
+                self.set_status(format!("Could not open update log: {e}"), true);
+                return;
+            }
+        };
+        let mut command = Command::new("powershell.exe");
+        command
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                &script,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log_file))
+            .stderr(Stdio::from(stderr));
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000);
+        }
+        match command.spawn() {
+            Ok(child) => {
+                self.update_process = Some(child);
+                self.update_log = Some(log_path);
+                self.set_status(
+                    "Downloading, building and installing the latest VICECORE runtime...",
+                    false,
+                );
+            }
+            Err(e) => self.set_status(format!("Could not start VICECORE updater: {e}"), true),
+        }
+    }
+
+    fn updates_page(&mut self, ui: &mut egui::Ui) {
+        ui.heading("VICECORE UPDATER");
+        ui.label("Check the latest main-branch build and safely update the installed runtime.");
+        ui.add_space(16.0);
+        ui.group(|ui| {
+            ui.heading("Installed version");
+            ui.label(format!(
+                "Installed commit: {}",
+                self.installed_commit
+                    .as_deref()
+                    .map(|s| s.chars().take(12).collect::<String>())
+                    .unwrap_or_else(|| "Unknown (not tracked yet)".to_owned())
+            ));
+            ui.label(format!(
+                "Latest commit: {}",
+                self.latest_commit
+                    .as_deref()
+                    .map(|s| s.chars().take(12).collect::<String>())
+                    .unwrap_or_else(|| if self.update_check.is_some() {
+                        "Checking...".to_owned()
+                    } else {
+                        "Not checked".to_owned()
+                    })
+            ));
+            let available = self
+                .latest_commit
+                .as_ref()
+                .is_some_and(|latest| self.installed_commit.as_ref() != Some(latest));
+            if available {
+                ui.colored_label(
+                    egui::Color32::LIGHT_GREEN,
+                    "A newer or untracked VICECORE build is available.",
+                );
+            } else if self.latest_commit.is_some() {
+                ui.colored_label(egui::Color32::LIGHT_GREEN, "VICECORE is up to date.");
+            }
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        self.update_check.is_none() && self.update_process.is_none(),
+                        egui::Button::new("CHECK FOR UPDATES"),
+                    )
+                    .clicked()
+                {
+                    self.start_update_check();
+                }
+                if ui
+                    .add_enabled(
+                        available
+                            && self.update_process.is_none()
+                            && self.build_process.is_none()
+                            && self.session_process.is_none(),
+                        egui::Button::new("DOWNLOAD AND INSTALL UPDATE"),
+                    )
+                    .clicked()
+                {
+                    self.start_runtime_update();
+                }
+            });
+        });
+        ui.add_space(12.0);
+        ui.add_space(12.0);
+        ui.group(|ui| {
+            ui.heading("LAUNCHER SELF-UPDATE");
+            ui.label("Keep VICECORE Launcher itself up to date, independently from the graphics runtime.");
+            ui.label(format!("Installed launcher commit: {}", self.installed_launcher_commit.as_deref().map(|s| s.chars().take(12).collect::<String>()).unwrap_or_else(|| "Unknown".to_owned())));
+            ui.label(format!("Latest launcher commit: {}", self.latest_launcher_commit.as_deref().map(|s| s.chars().take(12).collect::<String>()).unwrap_or_else(|| if self.launcher_update_check.is_some() { "Checking...".to_owned() } else { "Not checked".to_owned() })));
+            let launcher_available = self.latest_launcher_commit.as_ref().is_some_and(|latest| self.installed_launcher_commit.as_ref() != Some(latest));
+            if launcher_available { ui.colored_label(egui::Color32::LIGHT_GREEN, "A launcher update is available."); }
+            else if self.latest_launcher_commit.is_some() { ui.colored_label(egui::Color32::LIGHT_GREEN, "Launcher is up to date."); }
+            ui.horizontal(|ui| {
+                if ui.add_enabled(self.launcher_update_check.is_none(), egui::Button::new("CHECK LAUNCHER UPDATES")).clicked() { self.start_launcher_update_check(); }
+                if ui.add_enabled(launcher_available && self.build_process.is_none() && self.update_process.is_none() && self.session_process.is_none(), egui::Button::new("UPDATE LAUNCHER AND RESTART")).clicked() { self.start_launcher_update(); }
+            });
+            ui.label("The launcher downloads and builds its own latest version, then closes briefly so Windows can replace the running EXE. It automatically restarts. A timestamped backup is retained.");
+            ui.label("Requires Git, Rust/Cargo and read access to the private Vicecore-Launcher repository.");
+        });
+        ui.group(|ui| {
+            ui.heading("Safe update process");
+            ui.label("The updater downloads the selected main-branch commit into a separate staging folder, builds it with Cargo, then replaces vicecore.exe only after a successful build.");
+            ui.label("The previous runtime is kept as vicecore-backup-*.exe. If installation fails, the updater restores the previous executable.");
+            ui.label("Your settings, game files and existing source checkout are not modified.");
+            ui.label("Git and Rust/Cargo are required. Your Windows Git credentials must have access to the private VICECORE repository.");
+        });
+        if let Some(path) = &self.update_log {
+            ui.add_space(8.0);
+            ui.label(format!("Update log: {}", path.display()));
+            if ui.button("Open update log").clicked() {
+                let _ = Command::new("notepad.exe").arg(path).spawn();
+            }
+        }
+    }
     fn finish_setup(&mut self) {
         if !self.game_exe().is_file() {
             self.set_status(
@@ -805,6 +1220,31 @@ impl Launcher {
             }
             if self.page == "tools" {
                 ui.add_space(12.0);
+                ui.heading("Crash dumps");
+                ui.label("Enable Windows full-memory dumps for vicecore.exe. Windows will ask for administrator permission.");
+                ui.label(egui::RichText::new("Dump folder: %LOCALAPPDATA%\\VICECORE\\Dumps").small());
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Enable crash dumps").clicked() {
+                        match configure_crash_dumps(true) {
+                            Ok(()) => self.set_status("Administrator approval requested. Accept the Windows UAC prompt to enable full crash dumps.", false),
+                            Err(error) => self.set_status(format!("Could not request crash dump setup: {error}"), true),
+                        }
+                    }
+                    if ui.button("Open dump folder").clicked() {
+                        let folder = crash_dump_dir();
+                        let _ = fs::create_dir_all(&folder);
+                        if let Err(error) = Command::new("explorer.exe").arg(&folder).spawn() {
+                            self.set_status(format!("Could not open dump folder: {error}"), true);
+                        }
+                    }
+                    if ui.button("Disable crash dumps").clicked() {
+                        match configure_crash_dumps(false) {
+                            Ok(()) => self.set_status("Administrator approval requested to disable crash dumps.", false),
+                            Err(error) => self.set_status(format!("Could not request crash dump removal: {error}"), true),
+                        }
+                    }
+                });
+                ui.add_space(12.0);
                 ui.heading("Launcher actions");
                 ui.label("These actions run through the same VICECORE command-line engine as the F1 menu.");
                 ui.label(egui::RichText::new("Close the game before preloading, clearing the cache, or importing/exporting saves.").small().color(egui::Color32::from_rgb(220, 165, 90)));
@@ -856,6 +1296,88 @@ impl eframe::App for Launcher {
                     "VICECORE build/install failed. Check Rust, Cargo, Git and the build output.",
                     true,
                 );
+            }
+        }
+        let mut check_result = None;
+        if let Some(receiver) = self.update_check.as_ref() {
+            match receiver.try_recv() {
+                Ok(result) => check_result = Some(result),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    check_result = Some(Err("Update check stopped unexpectedly".to_owned()))
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(500))
+                }
+            }
+        }
+        if let Some(result) = check_result {
+            self.update_check = None;
+            match result {
+                Ok(sha) => {
+                    self.latest_commit = Some(sha.clone());
+                    let available = self.installed_commit.as_ref() != Some(&sha);
+                    self.set_status(
+                        if available {
+                            "VICECORE update available"
+                        } else {
+                            "VICECORE is up to date"
+                        },
+                        false,
+                    );
+                }
+                Err(error) => self.set_status(format!("Update check failed: {error}"), true),
+            }
+        }
+        let mut launcher_check_result = None;
+        if let Some(receiver) = self.launcher_update_check.as_ref() {
+            match receiver.try_recv() {
+                Ok(result) => launcher_check_result = Some(result),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    launcher_check_result =
+                        Some(Err("Launcher update check stopped unexpectedly".to_owned()))
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(500))
+                }
+            }
+        }
+        if let Some(result) = launcher_check_result {
+            self.launcher_update_check = None;
+            match result {
+                Ok(sha) => self.latest_launcher_commit = Some(sha),
+                Err(error) => {
+                    self.set_status(format!("Launcher update check failed: {error}"), true)
+                }
+            }
+        }
+        let mut update_finished = None;
+        if let Some(child) = self.update_process.as_mut() {
+            match child.try_wait() {
+                Ok(Some(status)) => update_finished = Some(status.success()),
+                Ok(None) => ctx.request_repaint_after(std::time::Duration::from_millis(500)),
+                Err(_) => update_finished = Some(false),
+            }
+        }
+        if let Some(success) = update_finished {
+            self.update_process = None;
+            if success {
+                self.installed_commit = fs::read_to_string(home_dir().join("runtime-commit.txt"))
+                    .ok()
+                    .map(|v| v.trim().to_owned());
+                self.set_status("VICECORE runtime updated successfully. Previous executable retained for rollback.", false);
+            } else {
+                let detail = self
+                    .update_log
+                    .as_ref()
+                    .and_then(|p| fs::read_to_string(p).ok())
+                    .and_then(|s| {
+                        s.lines()
+                            .rev()
+                            .find(|line| !line.trim().is_empty())
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| "Open the update log for details.".to_owned());
+                self.set_status(format!("VICECORE update failed: {detail}"), true);
             }
         }
         let mut session_exit = None;
@@ -922,6 +1444,12 @@ impl eframe::App for Launcher {
                 {
                     self.page = "setup".to_owned();
                 }
+                if ui
+                    .selectable_label(self.page == "updates", "  UPDATES")
+                    .clicked()
+                {
+                    self.page = "updates".to_owned();
+                }
                 ui.label(
                     egui::RichText::new("CONFIGURATION")
                         .small()
@@ -950,6 +1478,8 @@ impl eframe::App for Launcher {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 if self.page == "setup" {
                     self.setup_page(ui);
+                } else if self.page == "updates" {
+                    self.updates_page(ui);
                 } else if self.page == "home" {
                     self.home_page(ui);
                 } else {
@@ -1250,6 +1780,38 @@ fn build_safe_telemetry_report(
         "- Runtime warnings: {warnings}\n- Runtime errors: {errors}\n"
     ));
     report
+}
+fn crash_dump_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("VICECORE")
+        .join("Dumps")
+}
+
+fn configure_crash_dumps(enable: bool) -> Result<(), String> {
+    let dir = crash_dump_dir();
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let script_path = home_dir().join("configure-crash-dumps.ps1");
+    let script = if enable {
+        format!(
+            "$ErrorActionPreference='Stop'; New-Item -ItemType Directory -Force -Path '{}' | Out-Null; $key='HKLM:\\SOFTWARE\\Microsoft\\Windows\\Windows Error Reporting\\LocalDumps\\vicecore.exe'; New-Item -Path $key -Force | Out-Null; New-ItemProperty -Path $key -Name DumpFolder -PropertyType ExpandString -Value '{}' -Force | Out-Null; New-ItemProperty -Path $key -Name DumpType -PropertyType DWord -Value 2 -Force | Out-Null; New-ItemProperty -Path $key -Name DumpCount -PropertyType DWord -Value 10 -Force | Out-Null",
+            dir.display(),
+            dir.display()
+        )
+    } else {
+        "$ErrorActionPreference='Stop'; $key='HKLM:\\SOFTWARE\\Microsoft\\Windows\\Windows Error Reporting\\LocalDumps\\vicecore.exe'; if (Test-Path $key) { Remove-Item -Path $key -Recurse -Force }".to_owned()
+    };
+    fs::write(&script_path, script).map_err(|e| e.to_string())?;
+    let argument = format!(
+        "Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File \"{}\"'",
+        script_path.display()
+    );
+    Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &argument])
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 fn home_dir() -> PathBuf {
     if let Some(path) = std::env::var_os("VICECORE_HOME").filter(|p| !p.is_empty()) {
